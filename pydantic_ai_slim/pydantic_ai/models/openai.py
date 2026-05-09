@@ -335,6 +335,45 @@ def _check_azure_content_filter(e: APIStatusError, system: str, model_name: str)
     return None
 
 
+def _is_invalid_encrypted_content_error(e: ModelHTTPError) -> bool:
+    if e.status_code != 400:
+        return False
+
+    body = e.body
+    if isinstance(body, dict):
+        error = body.get('error')
+        if isinstance(error, dict):
+            code = error.get('code')
+            if code == 'invalid_encrypted_content':
+                return True
+            message = error.get('message')
+            if isinstance(message, str) and 'encrypted content' in message.lower():
+                return True
+
+    return 'invalid_encrypted_content' in str(body)
+
+
+def _disable_openai_reasoning_ids(model_settings: OpenAIResponsesModelSettings) -> OpenAIResponsesModelSettings:
+    retry_settings = dict(model_settings)
+    retry_settings['openai_send_reasoning_ids'] = False
+    return cast(OpenAIResponsesModelSettings, retry_settings)
+
+
+def _strip_encrypted_reasoning_content(messages: list[ModelMessage]) -> list[ModelMessage]:
+    cleaned_messages: list[ModelMessage] = []
+    for message in messages:
+        if isinstance(message, ModelResponse):
+            parts = [
+                replace(part, signature=None)
+                if isinstance(part, ThinkingPart) and part.signature is not None
+                else part
+                for part in message.parts
+            ]
+            message = replace(message, parts=parts)
+        cleaned_messages.append(message)
+    return cleaned_messages
+
+
 def _drop_sampling_params_for_reasoning(
     profile: OpenAIModelProfile,
     model_settings: OpenAIChatModelSettings,
@@ -1522,17 +1561,28 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings,
             model_request_parameters,
         )
-        response = await self._responses_create(
-            messages, False, cast(OpenAIResponsesModelSettings, model_settings or {}), model_request_parameters
-        )
+        openai_model_settings = cast(OpenAIResponsesModelSettings, model_settings or {})
+        try:
+            response = await self._responses_create(
+                messages, False, openai_model_settings, model_request_parameters
+            )
+        except ModelHTTPError as e:
+            if not _is_invalid_encrypted_content_error(e):
+                raise
+
+            openai_model_settings = _disable_openai_reasoning_ids(openai_model_settings)
+            response = await self._responses_create(
+                _strip_encrypted_reasoning_content(messages),
+                False,
+                openai_model_settings,
+                model_request_parameters,
+            )
 
         # Handle ModelResponse
         if isinstance(response, ModelResponse):
             return response
 
-        return self._process_response(
-            response, cast(OpenAIResponsesModelSettings, model_settings or {}), model_request_parameters
-        )
+        return self._process_response(response, openai_model_settings, model_request_parameters)
 
     @asynccontextmanager
     async def request_stream(
@@ -1547,12 +1597,25 @@ class OpenAIResponsesModel(Model[AsyncOpenAI]):
             model_settings,
             model_request_parameters,
         )
-        response = await self._responses_create(
-            messages, True, cast(OpenAIResponsesModelSettings, model_settings or {}), model_request_parameters
-        )
+        openai_model_settings = cast(OpenAIResponsesModelSettings, model_settings or {})
+        try:
+            response = await self._responses_create(
+                messages, True, openai_model_settings, model_request_parameters
+            )
+        except ModelHTTPError as e:
+            if not _is_invalid_encrypted_content_error(e):
+                raise
+
+            openai_model_settings = _disable_openai_reasoning_ids(openai_model_settings)
+            response = await self._responses_create(
+                _strip_encrypted_reasoning_content(messages),
+                True,
+                openai_model_settings,
+                model_request_parameters,
+            )
         async with response:
             yield await self._process_streamed_response(
-                response, cast(OpenAIResponsesModelSettings, model_settings or {}), model_request_parameters
+                response, openai_model_settings, model_request_parameters
             )
 
     def _process_response(  # noqa: C901

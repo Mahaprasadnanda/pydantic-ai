@@ -3163,6 +3163,88 @@ async def test_openai_responses_thinking_with_multiple_summaries(allow_model_req
     )
 
 
+async def test_openai_responses_retries_invalid_encrypted_content(allow_model_requests: None):
+    retry_error = ModelHTTPError(
+        400,
+        'gpt-5',
+        {
+            'error': {
+                'message': 'The encrypted content for item rs_123 could not be verified.',
+                'type': 'invalid_request_error',
+                'code': 'invalid_encrypted_content',
+            }
+        },
+    )
+    c = response_message(
+        [
+            ResponseOutputMessage(
+                id='msg_456',
+                content=cast(
+                    list[Content],
+                    [ResponseOutputText(text='retry succeeded', type='output_text', annotations=[])],
+                ),
+                role='assistant',
+                status='completed',
+                type='message',
+            ),
+        ],
+    )
+
+    class ErrorThenSuccessClient:
+        base_url = 'https://api.openai.com/v1'
+
+        def __init__(self) -> None:
+            self.response_kwargs: list[dict[str, Any]] = []
+            self.index = 0
+            self.responses = type('Responses', (), {})()
+            self.responses.create = self.responses_create
+
+        async def responses_create(self, *_args: Any, **kwargs: Any) -> Any:
+            self.response_kwargs.append(kwargs)
+            self.index += 1
+            if self.index == 1:
+                raise retry_error
+            return c
+
+    mock_client = cast(AsyncOpenAI, ErrorThenSuccessClient())
+    model = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(openai_client=mock_client))
+    messages: list[ModelRequest | ModelResponse] = [
+        ModelResponse(
+            parts=[
+                ThinkingPart(
+                    content='prior reasoning',
+                    id='rs_123',
+                    signature='encrypted-sig',
+                    provider_name='openai',
+                ),
+                TextPart(content='prior answer', id='msg_123', provider_name='openai'),
+            ],
+            model_name='gpt-5',
+            provider_name='openai',
+        ),
+        ModelRequest(parts=[UserPromptPart(content='follow up')]),
+    ]
+
+    response = await model.request(messages, None, ModelRequestParameters())
+
+    assert response.parts == snapshot([TextPart(content='retry succeeded', id='msg_456', provider_name='openai')])
+    assert cast(ThinkingPart, messages[0].parts[0]).signature == 'encrypted-sig'
+    response_kwargs = cast(Any, mock_client).response_kwargs
+    assert response_kwargs[0]['input'][0] == snapshot(
+        {
+            'id': 'rs_123',
+            'summary': [{'text': 'prior reasoning', 'type': 'summary_text'}],
+            'encrypted_content': 'encrypted-sig',
+            'type': 'reasoning',
+        }
+    )
+    retry_input = response_kwargs[1]['input']
+    assert not any(item.get('encrypted_content') for item in retry_input if isinstance(item, dict))
+    assert response_kwargs[1]['input'][0] == snapshot(
+        {'role': 'assistant', 'content': '<think>\nprior reasoning\n</think>'}
+    )
+
+
 async def test_openai_responses_thinking_with_modified_history(allow_model_requests: None, openai_api_key: str):
     m = OpenAIResponsesModel('gpt-5', provider=OpenAIProvider(api_key=openai_api_key))
     settings = OpenAIResponsesModelSettings(openai_reasoning_effort='low', openai_reasoning_summary='detailed')
